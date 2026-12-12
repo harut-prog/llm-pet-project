@@ -1,0 +1,63 @@
+# Дашборд Grafana для API-реранкера. Подхватывается sidecar'ом по метке
+# grafana_dashboard=1 (NAMESPACE=ALL). Агрегаты без user/request-id в labels.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-rerank-api
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+data:
+  rerank-api.json: |
+    {
+      "uid": "rerank-api",
+      "title": "Rerank API",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "15s",
+      "time": {"from": "now-6h", "to": "now"},
+      "panels": [
+        {
+          "id": 1,
+          "title": "RPS",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+          "fieldConfig": {"defaults": {"unit": "reqps", "custom": {"fillOpacity": 15}}},
+          "targets": [
+            {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum(rate(rerank_requests_total[1m]))", "legendFormat": "rps"}
+          ]
+        },
+        {
+          "id": 2,
+          "title": "Latency (p50/p95/p99)",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+          "fieldConfig": {"defaults": {"unit": "s", "custom": {"fillOpacity": 10}}},
+          "targets": [
+            {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.50, sum(rate(rerank_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50"},
+            {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.95, sum(rate(rerank_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95"},
+            {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.99, sum(rate(rerank_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p99"}
+          ]
+        },
+        {
+          "id": 3,
+          "title": "Requests by fallback",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+          "fieldConfig": {"defaults": {"unit": "reqps", "custom": {"fillOpacity": 15}}},
+          "targets": [
+            {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum by (fallback) (rate(rerank_requests_total[5m]))", "legendFormat": "fallback={{fallback}}"}
+          ]
+        },
+        {
+          "id": 4,
+          "title": "Fallback rate",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+          "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1, "custom": {"fillOpacity": 20}}},
+          "targets": [
+            {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum(rate(rerank_requests_total{fallback=\"true\"}[5m])) / clamp_min(sum(rate(rerank_requests_total[5m])), 1e-9)", "legendFormat": "fallback share"}
+          ]
+        }
+      ]
+    }

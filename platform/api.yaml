@@ -1,0 +1,164 @@
+# API реранкера пассажей: POST /v1/rerank.
+# Вход — query + кандидаты В ПОРЯДКЕ BM25; LLM переставляет первые RERANK_TOP,
+# хвост сохраняет, при недоступности LLM возвращает входной порядок (fallback_used=true).
+# LLM (vLLM) доступен через SSH-sidecar к GPU-серверу (том ssh-key, см. ssh-sidecar.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: llmops
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      serviceAccountName: default
+      containers:
+        - name: api
+          image: llmops-api:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {containerPort: 8080}
+          env:
+            - {name: S3_ENDPOINT, value: "http://rustfs.llmops.svc.cluster.local:9000"}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom: {secretKeyRef: {name: s3-credentials, key: AWS_ACCESS_KEY_ID}}
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: s3-credentials, key: AWS_SECRET_ACCESS_KEY}}
+            - {name: MLFLOW_TRACKING_URI, value: "http://mlflow.llmops.svc.cluster.local:5000"}
+            - {name: MLFLOW_S3_ENDPOINT_URL, value: "http://rustfs.llmops.svc.cluster.local:9000"}
+            # vLLM на GPU-сервере (порт пробрасывается SSH-sidecar'ом).
+            # Модель — базовая (zero-shot): адаптера под passage reranking нет,
+            # поэтому имя должно совпадать с --served-model-name (scripts/serve-base.sh).
+            - {name: VLLM_BASE_URL, value: "http://127.0.0.1:18000/v1"}
+            - {name: VLLM_MODEL, value: "base"}
+            # RERANK_TOP — сколько первых кандидатов переставляет LLM (остальные идут как пришли)
+            - {name: RERANK_TOP, value: "20"}
+            - {name: CLICKHOUSE_URL, value: "http://clickhouse.llmops.svc.cluster.local:8123"}
+            - {name: CLICKHOUSE_USER, value: "langfuse"}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom: {secretKeyRef: {name: clickhouse-credentials, key: password}}
+            # Langfuse-трассы: включены, когда заданы все три (см. секрет langfuse-sdk).
+            - {name: LANGFUSE_HOST, value: "http://langfuse-web.llmops.svc.cluster.local:3000"}
+            - name: LANGFUSE_PUBLIC_KEY
+              valueFrom: {secretKeyRef: {name: langfuse-sdk, key: publicKey}}
+            - name: LANGFUSE_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: langfuse-sdk, key: secretKey}}
+          # SSH-тоннель к GPU-серверу: 127.0.0.1:18000 -> GPU:127.0.0.1:8000 (vLLM).
+          # Ключ монтируется в контейнер ssh-sidecar как id_ed25519 (элемент ssh-privatekey,
+          # mode 0400), поэтому chmod в команде не нужен — том read-only.
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 1Gi}
+        - name: ssh-sidecar
+          image: llmops-ssh-sidecar:dev
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef: {name: gpu-ssh-env, optional: true}
+          volumeMounts:
+            - {name: ssh-key, mountPath: /ssh, readOnly: true}
+            - {name: known-hosts, mountPath: /known-hosts, readOnly: true}
+            - {name: ssh-env, mountPath: /ssh-env, readOnly: true}
+          command:
+            - sh
+            - -ec
+            - |
+              # Самовосстанавливающийся тоннель + активный отзыв доступа.
+              # Конфигурация читается из смонтированных секретов (тома обновляются без рестарта),
+              # а живая SSH-сессия рвётся, как только ключ/env/known_hosts исчезают.
+              while true; do
+                host="${GPU_HOST:-}"; user="${GPU_USER:-}"; port="${GPU_PORT:-22}"
+                [ -s /ssh-env/GPU_HOST ] && host="$(cat /ssh-env/GPU_HOST)"
+                [ -s /ssh-env/GPU_USER ] && user="$(cat /ssh-env/GPU_USER)"
+                [ -s /ssh-env/GPU_PORT ] && port="$(cat /ssh-env/GPU_PORT)"
+                if [ ! -f /ssh/id_ed25519 ] || [ -z "$host" ] || [ -z "$user" ] || [ ! -s /known-hosts/known_hosts ]; then
+                  echo "конфигурация неполная (ключ/env/known_hosts) — ждём 30 с; /v1/rerank работает с fallback"
+                  sleep 30
+                  continue
+                fi
+                echo "подключаюсь: $user@$host:$port"
+                ssh -i /ssh/id_ed25519 -p "$port" \
+                  -o BatchMode=yes -o StrictHostKeyChecking=yes \
+                  -o UserKnownHostsFile=/known-hosts/known_hosts \
+                  -o GlobalKnownHostsFile=/dev/null \
+                  -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+                  -N -L 18000:127.0.0.1:8000 "$user@$host" &
+                ssh_pid=$!
+                while kill -0 "$ssh_pid" 2>/dev/null; do
+                  sleep 5
+                  if [ ! -f /ssh/id_ed25519 ] || [ ! -s /ssh-env/GPU_HOST ] || [ ! -s /ssh-env/GPU_USER ] \
+                     || [ ! -s /known-hosts/known_hosts ]; then
+                    echo "конфигурация отозвана — рву тоннель"
+                    kill "$ssh_pid" 2>/dev/null
+                    break
+                  fi
+                done
+                wait "$ssh_pid" 2>/dev/null || echo "ssh завершился — повтор через 30 с"
+                sleep 30
+              done
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+      volumes:
+        - name: ssh-env
+          secret:
+            secretName: gpu-ssh-env
+            optional: true
+        - name: known-hosts
+          configMap:
+            name: gpu-known-hosts
+            optional: true
+        - name: ssh-key
+          secret:
+            secretName: gpu-ssh-key
+            optional: true
+            defaultMode: 0400
+            items:
+              - {key: ssh-privatekey, path: id_ed25519}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: llmops
+  labels: {app: api}
+spec:
+  selector: {app: api}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+---
+# Prometheus будет скрейпить /metrics API и складывать агрегаты в Grafana.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: api
+  namespace: llmops
+spec:
+  selector:
+    matchLabels: {app: api}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  namespace: llmops
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: api.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: api, port: {number: 8080}}

@@ -1,0 +1,67 @@
+langfuse:
+  salt:
+    secretKeyRef:
+      name: langfuse-credentials
+      key: SALT
+  encryptionKey:
+    secretKeyRef:
+      name: langfuse-credentials
+      key: ENCRYPTION_KEY
+  nextauth:
+    url: http://langfuse.localhost
+    secret:
+      secretKeyRef:
+        name: langfuse-credentials
+        key: NEXTAUTH_SECRET
+
+postgresql:
+  deploy: false
+  host: postgres.llmops.svc.cluster.local
+  port: 5432
+  auth:
+    username: langfuse
+    database: langfuse
+    existingSecret: postgres-credentials
+    secretKeys:
+      userPasswordKey: langfuse-password
+
+clickhouse:
+  deploy: false
+  host: clickhouse.llmops.svc.cluster.local
+  database: langfuse
+  auth:
+    username: langfuse
+    existingSecret: clickhouse-credentials
+    existingSecretKey: password
+  cluster:
+    enabled: false
+  migration:
+    url: clickhouse://clickhouse.llmops.svc.cluster.local:9000
+
+redis:
+  deploy: true
+  auth:
+    existingSecret: redis-credentials
+    existingSecretPasswordKey: password
+  dataStorage:
+    requestedSize: 1Gi
+
+s3:
+  deploy: false
+  bucket: langfuse-events
+  region: us-east-1
+  endpoint: http://rustfs.llmops.svc.cluster.local:9000
+  forcePathStyle: true
+  accessKeyId:
+    secretKeyRef:
+      name: s3-credentials
+      key: AWS_ACCESS_KEY_ID
+  secretAccessKey:
+    secretKeyRef:
+      name: s3-credentials
+      key: AWS_SECRET_ACCESS_KEY
+  mediaUpload:
+    enabled: false
+  batchExport:
+    enabled: false
+    

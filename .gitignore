@@ -1,0 +1,23 @@
+# Python / инструменты
+.uv-cache
+.venv
+__pycache__/
+.pytest_cache/
+pytest-cache-files-*/
+.ruff_cache/
+.env
+.tmp/
+
+# Данные — только в S3, локальные копии не коммитятся
+.data/
+*.jsonl
+training-export/
+eval.jsonl
+
+# Модели — только через MLflow/HF, артефакты не в корне
+*.joblib
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.gguf

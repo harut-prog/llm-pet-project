@@ -1,0 +1,64 @@
+# SSH-sidecar к GPU-серверу (vLLM): 127.0.0.1:18000 -> GPU:127.0.0.1:8000.
+#
+# Sidecar уже подключён в `platform/api.yaml` (контейнер ssh-sidecar + том ssh-key).
+# Здесь — только то, что нужно создать в кластере, и правила, которые легко нарушить.
+#
+# 1) Ключ. Секрет типа ssh-auth хранит ключ под именем `ssh-privatekey`, а монтируется он
+#    как `id_ed25519` через `items` (см. api.yaml). Без `items` файл будет называться
+#    ssh-privatekey, и `ssh -i /ssh/id_ed25519` не найдёт ключ.
+#    Режим задаётся `defaultMode: 0400`; `chmod` в команде НЕ нужен — том read-only,
+#    chmod упадёт с "Read-only file system".
+#
+#   kubectl -n llmops create secret generic gpu-ssh-key \
+#     --from-file=ssh-privatekey=$HOME/.ssh/id_ed25519
+#
+# 2) Адрес GPU-сервера. Секрет опционален: без него (или без ключа) sidecar спит,
+#    API работает и отдаёт входной BM25-порядок с fallback_used=true.
+#
+#   kubectl -n llmops create secret generic gpu-ssh-env \
+#     --from-literal=GPU_HOST=<host> --from-literal=GPU_USER=root --from-literal=GPU_PORT=<порт>
+#
+# 3) Ключ хоста закреплён (StrictHostKeyChecking=yes). ConfigMap обязателен: без него
+#    sidecar спит, а не подключается «вслепую». Формат — как в known_hosts:
+#
+#   ssh-keyscan -p <порт> <host> > known_hosts      # один раз, сверить fingerprint с провайдером
+#   kubectl -n llmops create configmap gpu-known-hosts --from-file=known_hosts
+#
+#    Для нестандартного порта запись выглядит как [host]:port ssh-ed25519 AAAA...
+#
+# 4) На GPU-сервере vLLM должен слушать 127.0.0.1:8000 (scripts/serve-base.sh).
+#    Проверка тоннеля из пода API:
+#      kubectl -n llmops exec deploy/api -c api -- \
+#        python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:18000/v1/models', timeout=5).read()[:200])"
+#
+# 5) Проверка без GPU — тестовый SSH-сервер в кластере: `platform/ssh-test.yaml`
+#    (sshd на 2222 + мок vLLM на 8000). Временный, применяется вручную.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gpu-ssh-key
+  namespace: llmops
+type: kubernetes.io/ssh-auth
+stringData:
+  ssh-privatekey: |
+    <содержимое ~/.ssh/id_ed25519>
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gpu-ssh-env
+  namespace: llmops
+stringData:
+  GPU_HOST: <host>
+  GPU_USER: root
+  GPU_PORT: "<порт ssh>"#
+# 6) Семантика секретов (замерено в кластере):
+#    - появились ключ/env/known_hosts -> sidecar подключается сам, ~30-90 с (цикл 30 с +
+#      задержка проекции Secret в том), рестарт пода не нужен;
+#    - удалён любой из них -> живая SSH-сессия рвётся, ~5 с после того, как kubelet
+#      обновил том; доступ отзывается немедленно, а не при следующем переподключении;
+#    - ускорить подхват/отзыв можно рестартом: kubectl -n llmops rollout restart deployment/api
+#
+#    Почему том, а не env: значения Secret в env не обновляются без пересоздания пода,
+#    поэтому sidecar читает GPU_HOST/GPU_USER/GPU_PORT из файлов (/ssh-env) и следит за ними.

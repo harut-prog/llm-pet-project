@@ -1,0 +1,48 @@
+# Тестовый SSH-сервер для проверки sidecar-тоннеля без GPU-сервера.
+# Применяется вручную на время проверки, затем удаляется:
+#   kubectl -n llmops create configmap ssh-test-authorized-keys \
+#     --from-file=authorized_keys=$HOME/.ssh/id_ed25519.pub
+#   kubectl -n llmops create configmap mock-vllm --from-file=mock_vllm.py=<путь>/mock_vllm.py
+#   kubectl apply -f platform/ssh-test.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ssh-test
+  namespace: llmops
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: ssh-test}
+  template:
+    metadata:
+      labels: {app: ssh-test}
+    spec:
+      containers:
+        - name: sshd
+          image: llmops-sshtest:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: ssh, containerPort: 2222}
+            - {name: http, containerPort: 8000}
+          volumeMounts:
+            - {name: authorized, mountPath: /keys, readOnly: true}
+            - {name: mock, mountPath: /mock_vllm.py, subPath: mock_vllm.py, readOnly: true}
+          readinessProbe:
+            tcpSocket: {port: 2222}
+            periodSeconds: 3
+      volumes:
+        - name: authorized
+          configMap: {name: ssh-test-authorized-keys}
+        - name: mock
+          configMap: {name: mock-vllm}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ssh-test
+  namespace: llmops
+spec:
+  selector: {app: ssh-test}
+  ports:
+    - {name: ssh, port: 2222, targetPort: 2222}
+    - {name: http, port: 8000, targetPort: 8000}

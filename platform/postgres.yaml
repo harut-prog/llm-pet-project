@@ -1,0 +1,135 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init-scripts
+  namespace: llmops
+data:
+  init-dbs.sh: |
+    #!/bin/bash
+    set -e
+
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+      -- 1. Airflow
+      CREATE USER airflow WITH PASSWORD '${AIRFLOW_PASSWORD}';
+      CREATE DATABASE airflow OWNER airflow;
+      REVOKE ALL ON DATABASE airflow FROM PUBLIC;
+      GRANT CONNECT ON DATABASE airflow TO airflow;
+
+      -- 2. MLflow
+      CREATE USER mlflow WITH PASSWORD '${MLFLOW_PASSWORD}';
+      CREATE DATABASE mlflow OWNER mlflow;
+      REVOKE ALL ON DATABASE mlflow FROM PUBLIC;
+      GRANT CONNECT ON DATABASE mlflow TO mlflow;
+
+      -- 3. Langfuse
+      CREATE USER langfuse WITH PASSWORD '${LANGFUSE_PASSWORD}';
+      CREATE DATABASE langfuse OWNER langfuse;
+      REVOKE ALL ON DATABASE langfuse FROM PUBLIC;
+      GRANT CONNECT ON DATABASE langfuse TO langfuse;
+    EOSQL
+
+    # Изоляция схемы public внутри каждой БД (актуально для PostgreSQL 15+)
+    for db in airflow mlflow langfuse; do
+      psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$db" <<-EOSQL
+        REVOKE ALL ON SCHEMA public FROM PUBLIC;
+        GRANT ALL ON SCHEMA public TO $db;
+      EOSQL
+    done
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+  namespace: llmops
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: llmops
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  type: ClusterIP
+  ports:
+    - port: 5432
+      targetPort: 5432
+      name: postgres
+  selector:
+    app: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: llmops
+spec:
+  serviceName: "postgres"
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17.2-alpine
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: postgres-password
+            - name: AIRFLOW_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: airflow-password
+            - name: MLFLOW_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: mlflow-password
+            - name: LANGFUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: langfuse-password
+          volumeMounts:
+            - name: postgres-storage
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "postgres"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+      volumes:
+        - name: postgres-storage
+          persistentVolumeClaim:
+            claimName: postgres-pvc
+        - name: init-scripts
+          configMap:
+            name: postgres-init-scripts
+            defaultMode: 0755

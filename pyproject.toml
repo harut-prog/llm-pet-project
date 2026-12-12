@@ -1,0 +1,54 @@
+[project]
+name = "llmproject"
+version = "0.1.0"
+description = "Passage reranking with an LLM on local Kubernetes"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "boto3>=1.44.13",
+    "fastapi>=0.115.0",
+    "joblib>=1.4.0",
+    "langchain>=0.3.0",
+    "langchain-openai>=0.2.0",
+    "langfuse>=5.3.0",
+    "mlflow>=3.18.0",
+    "pandas>=2.2.0",
+    "prometheus-client>=0.21.0",
+    "pyarrow>=18.0.0",
+    "pydantic>=2.14.4",
+    "requests>=2.32.0",
+    "scikit-learn>=1.9.1",
+    "uvicorn>=0.30.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "locust>=2.47.0",
+    "pytest>=9.2.0",
+    "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.4",
+    "ruff>=0.17.6",
+]
+spark = [
+    "great-expectations>=1.25.0",
+    "pyspark>=4.3.0",
+]
+airflow = [
+    "apache-airflow>=3.4.0",
+    "apache-airflow-providers-cncf-kubernetes>=11.1.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["integrations: tests requiring the running kind-llm-recs platform"]
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

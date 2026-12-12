@@ -1,0 +1,3 @@
+# Образ sidecar: только ssh-клиент. Тоннель держится командой ssh -N -L из api.yaml.
+FROM alpine:3.20
+RUN apk add --no-cache openssh-client

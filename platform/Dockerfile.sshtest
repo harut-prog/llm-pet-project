@@ -1,0 +1,9 @@
+# Тестовый SSH-сервер для проверки sidecar-тоннеля без GPU.
+# Внутри: sshd (порт 2222) + мок vLLM (порт 8000) на одном хосте — ровно та топология,
+# которую sidecar пробрасывает как 127.0.0.1:18000 -> 127.0.0.1:8000.
+FROM alpine:3.20
+RUN apk add --no-cache openssh python3 && ssh-keygen -A
+COPY platform/ssh-test-entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+EXPOSE 2222 8000
+CMD ["/entrypoint.sh"]
