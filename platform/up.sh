@@ -20,8 +20,11 @@ echo "== локальный образ MLflow"
 docker image inspect llmops-mlflow:dev >/dev/null 2>&1 || \
   docker build -f platform/Dockerfile.mlflow -t llmops-mlflow:dev .
 
-echo "== сборка Spark (GX + S3A + код)"
-docker build -f platform/Dockerfile.spark -t llmops-spark:gx-1.25 .
+echo "== сборка Spark для статистик корпуса MS MARCO"
+docker build -f platform/Dockerfile.spark -t llmops-spark:corpus-stats .
+
+echo "== сборка API и BM25-подов"
+docker build -f platform/Dockerfile.api -t llmops-api:dev .
 
 echo "== образы, скачанные заранее (docker pull), кладём прямо в узел"
 # kind load docker-image падает на мультиплатформенных образах, если Docker Desktop хранит их в containerd
@@ -29,10 +32,14 @@ echo "== образы, скачанные заранее (docker pull), клад
 ARCH=$(docker version --format '{{.Server.Arch}}')
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-for img in llmops-mlflow:dev postgres:17.2-alpine apache/airflow:3.3.2 rustfs/rustfs:1.0.7 clickhouse/clickhouse-server:26.9-alpine apache/spark:4.0.1-python3 grafana/grafana:13.2.2-distroless llmops-spark:gx-1.25; do
+ARCHIVE="$TMP/image.tar"
+if command -v cygpath >/dev/null 2>&1; then
+  ARCHIVE=$(cygpath -w "$ARCHIVE")
+fi
+for img in llmops-mlflow:dev llmops-api:dev postgres:17.2-alpine apache/airflow:3.3.2 rustfs/rustfs:1.0.7 clickhouse/clickhouse-server:26.9-alpine apache/spark:4.0.1-python3 grafana/grafana:13.2.2-distroless llmops-spark:corpus-stats; do
   if docker image inspect "$img" >/dev/null 2>&1; then
-    docker save --platform "linux/$ARCH" "$img" -o "$TMP/image.tar"
-    kind load image-archive "$TMP/image.tar" --name "$CLUSTER" >/dev/null
+    docker save --platform "linux/$ARCH" "$img" -o "$ARCHIVE"
+    kind load image-archive "$ARCHIVE" --name "$CLUSTER" >/dev/null
     echo "  $img"
   fi
 done
@@ -56,6 +63,11 @@ helm repo add prometheus-community https://prometheus-community.github.io/helm-c
 helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/ >/dev/null 2>&1 || true
 helm repo add langfuse https://langfuse.github.io/langfuse-k8s >/dev/null
 helm repo update traefik prometheus-community metrics-server langfuse
+kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+# Secret привязан к namespace: Grafana читает его из monitoring, а исходный хранится в llmops.
+kubectl -n llmops get secret grafana-credentials -o json | \
+  python -c 'import json,sys; s=json.load(sys.stdin); print(json.dumps({"apiVersion":"v1","kind":"Secret","metadata":{"name":"grafana-credentials","namespace":"monitoring"},"type":s["type"],"data":s["data"]}))' | \
+  kubectl apply -f -
 helm upgrade --install metrics-server metrics-server/metrics-server --version 3.14.0 \
   -n kube-system -f platform/metrics-server-values.yaml --wait --timeout 5m
 helm upgrade --install traefik traefik/traefik --version 41.6.0 \

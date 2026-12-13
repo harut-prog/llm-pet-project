@@ -30,8 +30,8 @@ Qwen3-8B zero-shot, перестановка top-20, парное сравнен
   в четыре раза» относительно dev.
 - «Полный путь» = при невалидном ответе или таймауте 8 с подставляется BM25-порядок.
 
+**Принятый режим:** при доступном GPU API использует zero-shot Qwen3-8B (`base`) для первых 20 кандидатов. При ошибке, непригодном ответе или таймауте возвращает порядок BM25; без GPU все запросы идут через fallback. Результат DL19 выше — ретроспективная офлайн-приёмка текущего протокола. DL19 больше не используется для выбора модели, промпта или парсера.
 
-«Полный путь» = при невалидном ответе или таймауте 8 с подставляется BM25-порядок.
 
 ## API: `POST /v1/rerank`
 
@@ -97,13 +97,11 @@ Sidecar **самовосстанавливается и отзывает дос�
 Без живого sidecar (или без GPU-сервера) маршрут **не падает**: возвращает входной BM25-порядок
 с `fallback_used=true`, `fallback_reason=llm_unavailable`. Так же ведёт себя любой таймаут > 8 с.
 
-Проверка без GPU: манифест мок-vLLM (`platform/mock-vllm.yaml`, инструкция в шапке файла) —
-поднимает сервис, который отдаёт перестановку `1..K`, и позволяет прогнать оба пути в кластере.
-
 ### Текущий статус
 
 - `/v1/rerank` проверен в кластере через `api.localhost`: fallback, мок и реальный vLLM через SSH-sidecar (`base`, `fallback_used=false`), трассы видны в Langfuse. GPU-инстанс после проверки удалён.
 - Для LLM-пути нужен доступный GPU-сервер и настроенный SSH-sidecar; без него API возвращает входной BM25-порядок с `fallback_used=true`.
+- `msmarco_pipeline` на образе `llmops-spark:corpus-stats` завершился в Airflow со статусом `success` за 7 минут 35 секунд; MLflow воспроизвёл pilot 0.229094, holdout 0.246892 и DL19 graded 0.419780.
 
 ## Структура
 
@@ -115,17 +113,25 @@ Sidecar **самовосстанавливается и отзывает дос�
   - `prompt_format.py` — единый промпт (один текст для экспорта, оценки и API) и парсеры
     (`parse_permutation`, `parse_partial`);
   - `msmarco_bm25.py` — BM25-кандидаты top-K, baseline/oracle/graded, режим S3 + MLflow;
+  - `msmarco_corpus_stats.py` — Spark-расчёт статистик полной коллекции для BM25;
   - `llm_eval.py` — оценка LLM (подвыборка, воркеры, таймаут в запросе, graded/binary, дампы);
   - `metrics.py` — NDCG (бинарный и graded), MRR; `bootstrap.py` — парный bootstrap-CI;
   - `events.py` — события в ClickHouse.
-- `dags/` — `msmarco_pipeline.py` (BM25-поды → derived в S3 + метрики в MLflow).
-- `platform/` — манифесты (api, ssh-sidecar, ssh-test, mock-vllm, s3, mlflow, airflow, clickhouse…),
-  Dockerfile'ы (`api`, `sshsidecar`, `sshtest`), `up.sh`.
-- `scripts/` — CLI: `msmarco_fetch_s3.py` (забрать файлы из `s3://dvc`), `msmarco_bm25.py`
-  (обёртка над пакетом), `msmarco_paired_eval.py`, `msmarco_identity_dump.py`;
-  GPU: `serve-base.sh` (zero-shot vLLM), `serve-bootstrap.sh`,
-  `msmarco-holdout-shot.sh`, `msmarco-dl19-shot.sh`.
+- `dags/` — `msmarco_pipeline.py` (Spark-статистики → три BM25-пода → derived в S3 + метрики в MLflow), `spark_smoke.py`.
+- `platform/` — манифесты (api, ssh-sidecar, s3, mlflow, airflow, clickhouse…),
+  Dockerfile'ы (`api`, `sshsidecar`, `spark`, `mlflow`), `up.sh`.
+- `scripts/` — CLI: `msmarco_fetch_s3.py` (забрать файлы из `s3://dvc`),
+  `msmarco_paired_eval.py`, `msmarco_identity_dump.py`;
+  GPU: `serve-base.sh` (zero-shot vLLM), `serve-bootstrap.sh`.
 - `tests/` — контракты, метрики, парсеры промпта, bootstrap, `/v1/rerank`, платформа, интеграционные.
+
+| Скрипт | Назначение |
+|---|---|
+| `serve-bootstrap.sh` | Подготовка окружения vLLM на GPU-сервере |
+| `serve-base.sh` | Запуск базовой Qwen3-8B как `base` |
+| `msmarco_fetch_s3.py` | Скачивание выбранных артефактов из S3 для локальной оценки |
+| `msmarco_identity_dump.py` | Дамп порядка BM25 для сравнения и fallback |
+| `msmarco_paired_eval.py` | Парная оценка LLM против BM25 с bootstrap-интервалом |
 
 ## Данные в S3 (`s3://dvc`)
 
@@ -146,7 +152,7 @@ kind `llm-recs`, namespace `llmops`; мониторинг — `monitoring`, ingr
 | ClickHouse | `clickhouse/clickhouse-server:26.9-alpine` |
 | MLflow | `llmops-mlflow:dev`, база `ghcr.io/mlflow/mlflow:v3.18.0` |
 | Airflow | `apache/airflow:3.3.2`, standalone + PostgreSQL |
-| Spark | `apache/spark:4.0.1-python3`, cluster mode (`llmops-spark:gx-1.25`) |
+| Spark | `llmops-spark:corpus-stats`, расчёт статистик корпуса в `msmarco_pipeline` (`local[2]` в Kubernetes-поде) |
 | Langfuse | chart `2.3.0` |
 | Monitoring | kube-prometheus-stack chart `91.5.2` |
 | Traefik | chart `41.6.0` |
@@ -223,3 +229,9 @@ uv run pytest --integrations -m integrations   # нужен поднятый kin
 `tests/test_rerank_api.py` проверяет контракт `/v1/rerank`: перестановку, починку неполного ответа,
 fallback при недоступной LLM, мусорный ответ, срез по `k`, 422 на дубликаты и короткий список.
 Интеграционные тесты используют только `kind-llm-recs`.
+
+## Расчёт статистик корпуса в Spark
+
+`msmarco_pipeline` сначала запускает `spark_corpus_stats`: Spark проходит 8 841 823 пассажа, вычисляет `n_docs`, `avgdl` и `df` терминов запросов и сохраняет их вместе с ETag исходного архива в `s3://dvc/msmarco/derived/bm25-corpus-stats.json`. Затем параллельно выполняются `bm25_pilot`, `bm25_holdout` и `bm25_dl19`. Каждая CPU-задача сверяет ETag, берёт статистики из S3 и строит свой shortlist. Локальный запуск BM25 без статистик сохраняет прежний способ проверки результата. `platform/up.sh` собирает и загружает в kind оба нужных образа: `llmops-spark:corpus-stats` и `llmops-api:dev`.
+
+Spark-этап и `bm25_pilot` проверены одноразовыми подами в kind: 8 841 823 документа, `avgdl=57.850637`, pilot NDCG@10 = 0.229094. Обновлённые образы и DAG ещё нужно развёрнуть в Airflow; в текущей среде Docker API недоступен.

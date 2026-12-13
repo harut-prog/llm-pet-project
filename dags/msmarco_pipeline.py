@@ -5,9 +5,8 @@ from airflow.sdk import DAG
 from kubernetes import client as k8s
 from kubernetes.client import V1EnvFromSource, V1SecretEnvSource
 
-# MS MARCO: BM25-кандидаты top-K (CPU-под) -> derived в S3 + метрики и версии данных в MLflow.
-# Проход по коллекции 8.8 млн пассажей — один Python-процесс в поде.
-# Замеренный пик RSS на 300 запросах: 1 347 МБ (pilot). Отсюда requests 1Gi / limit 2Gi.
+# Spark один раз считает статистики по корпусу; CPU-поды строят три shortlist из этих статистик.
+# Лимит CPU-пода оставлен по прежнему замеру RSS на 300 запросах: 1 347 МБ.
 MEMORY_LIMIT = "2Gi"
 MEMORY_REQUEST = "1Gi"
 
@@ -42,9 +41,31 @@ def bm25_task(task_id: str, part: str, queries: int, k: int = 20) -> KubernetesP
     )
 
 
-# pilot (1-300) и holdout (301-600) — разработка и проверка; dl19 (43 оценённых) — финальный замер.
+def spark_corpus_stats_task() -> KubernetesPodOperator:
+    return KubernetesPodOperator(
+        task_id="spark_corpus_stats",
+        name="msmarco-corpus-stats",
+        namespace="llmops",
+        in_cluster=True,
+        image="llmops-spark:corpus-stats",
+        cmds=["/opt/spark/bin/spark-submit"],
+        arguments=["/opt/app/src/llmproject/msmarco_corpus_stats.py"],
+        env_vars={"S3_ENDPOINT": ENV["S3_ENDPOINT"]},
+        env_from=S3_SECRET_ENV,
+        container_resources=k8s.V1ResourceRequirements(
+            requests={"cpu": "2", "memory": "3Gi"},
+            limits={"cpu": "2", "memory": "4Gi"},
+        ),
+        get_logs=True,
+        startup_timeout_seconds=300,
+        execution_timeout=timedelta(minutes=90),
+        on_finish_action="delete_pod",
+    )
+
+
+# pilot (1–300) и holdout (301–600) — два среза dev; dl19 — 43 оценённых запроса.
 with DAG("msmarco_pipeline", start_date=datetime(2026, 1, 1, tzinfo=UTC),
          schedule=None, catchup=False, max_active_runs=1):
-    pilot = bm25_task("bm25_pilot", "pilot", 300)
-    holdout = bm25_task("bm25_holdout", "holdout", 300)
-    dl19 = bm25_task("bm25_dl19", "dl19", 200)
+    stats = spark_corpus_stats_task()
+    for part, queries in (("pilot", 300), ("holdout", 300), ("dl19", 200)):
+        stats >> bm25_task(f"bm25_{part}", part, queries)

@@ -31,7 +31,6 @@
 #      kubectl -n llmops exec deploy/api -c api -- \
 #        python -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:18000/v1/models', timeout=5).read()[:200])"
 #
-# 5) Проверка без GPU — тестовый SSH-сервер в кластере: `platform/ssh-test.yaml`
 #    (sshd на 2222 + мок vLLM на 8000). Временный, применяется вручную.
 ---
 apiVersion: v1

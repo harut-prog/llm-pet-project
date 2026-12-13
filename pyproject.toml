@@ -34,7 +34,6 @@ dev = [
     "ruff>=0.17.6",
 ]
 spark = [
-    "great-expectations>=1.25.0",
     "pyspark>=4.3.0",
 ]
 airflow = [

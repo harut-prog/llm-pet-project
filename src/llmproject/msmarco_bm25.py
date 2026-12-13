@@ -29,6 +29,8 @@ from llmproject.metrics import ndcg_at_k, ndcg_graded_at_k
 from llmproject.prompt_format import build_rerank_prompt
 
 K1, B = 0.82, 0.68
+STATS_KEY = "msmarco/derived/bm25-corpus-stats.json"
+SOURCE_KEY = "msmarco/raw/collectionandqueries.tar.gz"
 
 PARTS = {
     "pilot": {"offset": 0, "candidates": "top1000.dev.tar.gz", "qrels": "qrels.dev.small.tsv"},
@@ -104,7 +106,7 @@ def load_qrels(path: str) -> dict[str, dict[str, int]]:
 
 
 def build(collection: str, candidates: str, qrels_path: str, out_path: str,
-          queries_limit: int, offset: int, k: int) -> dict:
+          queries_limit: int, offset: int, k: int, corpus_stats: dict | None = None) -> dict:
     print("проход 1: список запросов…", flush=True)
     queries = scan_queries(candidates)
     all_qids = sorted(queries)
@@ -116,27 +118,46 @@ def build(collection: str, candidates: str, qrels_path: str, out_path: str,
     need = {pid for v in by_qid.values() for pid, _ in v}
     print(f"пар (qid,pid): {sum(len(v) for v in by_qid.values())}, уникальных pid: {len(need)}", flush=True)
 
-    print("проход по коллекции: df, длины, тексты кандидатов…", flush=True)
+    print("считаю статистики коллекции" if corpus_stats is None
+          else "использую статистики коллекции из Spark", flush=True)
     df: collections.Counter = collections.Counter()
     kept: dict[str, list[str]] = {}
-    n_docs = total_len = 0
-    with open(collection, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 2:
-                continue
-            pid, text = parts[0], "\t".join(parts[1:])
-            toks = tokens(text)
-            n_docs += 1
-            total_len += len(toks)
-            for term in set(toks):
-                df[term] += 1
-            if pid in need:
-                kept[pid] = toks
-            if n_docs % 2_000_000 == 0:
-                print(f"  {n_docs} документов, словарь {len(df)}", flush=True)
-    avgdl = total_len / max(1, n_docs)
-    print(f"документов {n_docs}, avgdl {avgdl:.1f}, словарь {len(df)}, кандидатов с текстом {len(kept)}", flush=True)
+    if corpus_stats is None:
+        n_docs = total_len = 0
+        with open(collection, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 2:
+                    continue
+                pid, text = parts[0], "\t".join(parts[1:])
+                toks = tokens(text)
+                n_docs += 1
+                total_len += len(toks)
+                for term in set(toks):
+                    df[term] += 1
+                if pid in need:
+                    kept[pid] = toks
+                if n_docs % 2_000_000 == 0:
+                    print(f"  {n_docs} документов, словарь {len(df)}", flush=True)
+        avgdl = total_len / max(1, n_docs)
+    else:
+        n_docs = corpus_stats["n_docs"]
+        avgdl = corpus_stats["avgdl"]
+        raw_df = corpus_stats["df"]
+        if (not isinstance(n_docs, int) or isinstance(n_docs, bool) or n_docs <= 0
+                or not isinstance(avgdl, (int, float)) or isinstance(avgdl, bool)
+                or not math.isfinite(avgdl) or avgdl <= 0
+                or not isinstance(raw_df, dict)
+                or any(not isinstance(count, int) or isinstance(count, bool)
+                       or count < 0 or count > n_docs for count in raw_df.values())):
+            raise ValueError("Некорректные статистики корпуса для BM25")
+        required_terms = {term for qid in chosen for term in tokens(queries[qid])}
+        missing_terms = required_terms - raw_df.keys()
+        if missing_terms:
+            raise ValueError(f"В статистиках корпуса отсутствуют {len(missing_terms)} терминов запросов")
+        df.update({term: count for term, count in raw_df.items() if count > 0})
+        kept = {pid: tokens(text) for pairs in by_qid.values() for pid, text in pairs}
+    print(f"документов {n_docs}, avgdl {avgdl:.1f}, терминов {len(df)}, текстов кандидатов {len(kept)}", flush=True)
 
     idf = {t: math.log(1 + (n_docs - d + 0.5) / (d + 0.5)) for t, d in df.items()}
 
@@ -222,7 +243,7 @@ def build(collection: str, candidates: str, qrels_path: str, out_path: str,
         "coverage": rel_in_top / max(1, rel_total),
         "docs_in_collection": n_docs,
         "avgdl": avgdl,
-        "vocab": len(df),
+        "scored_terms": len(df),
     }
     print("\nзапросов записано: {queries_written} | с оценками: {queries_judged} | "
           "с релевантным в пуле: {queries_with_relevant_in_pool}".format(**stats))
@@ -262,34 +283,37 @@ def run_s3(args) -> int:
     tmp = tempfile.mkdtemp(prefix="msmarco-job-")
     s3 = _s3()
     try:
+        stats_path = os.path.join(tmp, "corpus-stats.json")
+        s3.download_file(args.bucket, STATS_KEY, stats_path)
+        with open(stats_path, encoding="utf-8") as file:
+            corpus_stats = json.load(file)
+        source_etag = s3.head_object(Bucket=args.bucket, Key=SOURCE_KEY)["ETag"]
+        if corpus_stats.get("source_etag") != source_etag:
+            raise ValueError("Статистики BM25 не соответствуют исходному архиву коллекции")
+
         raw = {}
-        for name in (spec["candidates"], spec["qrels"], "collectionandqueries.tar.gz"):
+        for name in (spec["candidates"], spec["qrels"]):
             dst = os.path.join(tmp, name)
             s3.download_file(args.bucket, f"msmarco/raw/{name}", dst)
             raw[name] = dst
             print(f"скачано msmarco/raw/{name} ({os.path.getsize(dst) / 1e6:.1f} MB)", flush=True)
 
-        collection_dir = os.path.join(tmp, "cq")
-        os.makedirs(collection_dir, exist_ok=True)
-        with tarfile.open(raw["collectionandqueries.tar.gz"]) as t:
-            t.extractall(collection_dir)
-        collection = os.path.join(collection_dir, "collection.tsv")
-
         out_path = os.path.join(tmp, f"dev-short{args.k}.jsonl")
-        stats = build(collection, raw[spec["candidates"]], raw[spec["qrels"]], out_path,
-                      args.queries, spec["offset"], args.k)
+        stats = build("", raw[spec["candidates"]], raw[spec["qrels"]], out_path,
+                      args.queries, spec["offset"], args.k, corpus_stats=corpus_stats)
 
         key = f"msmarco/derived/{part}-short{args.k}.jsonl"
         s3.upload_file(out_path, args.bucket, key)
         print(f"загружено s3://{args.bucket}/{key} ({os.path.getsize(out_path) / 1e6:.1f} MB)", flush=True)
 
-        _log_mlflow(args, part, key, stats, raw)
+        _log_mlflow(args, part, key, stats, raw, corpus_stats)
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _log_mlflow(args, part: str, key: str, stats: dict, raw: dict) -> None:
+def _log_mlflow(args, part: str, key: str, stats: dict, raw: dict,
+                corpus_stats: dict | None = None) -> None:
     uri = os.getenv("MLFLOW_TRACKING_URI")
     if not uri:
         print("MLFLOW_TRACKING_URI не задан — метрики не логирую")
@@ -306,6 +330,8 @@ def _log_mlflow(args, part: str, key: str, stats: dict, raw: dict) -> None:
             "qrels_key": f"msmarco/raw/{PARTS[part]['qrels']}",
             "raw_sizes_mb": {os.path.basename(p): round(os.path.getsize(p) / 1e6, 1) for p in raw.values()},
             "derived_key": key,
+            "corpus_stats_key": STATS_KEY if corpus_stats else "local_scan",
+            "corpus_etag": corpus_stats.get("source_etag", "") if corpus_stats else "",
         })
         mlflow.log_metrics({k: float(v) for k, v in stats.items()})
         print(f"MLflow: msmarco-baseline / bm25-{part}-top{args.k} залогировано", flush=True)

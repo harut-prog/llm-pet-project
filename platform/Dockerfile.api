@@ -1,4 +1,4 @@
-# Образ API-реранкера (FastAPI + fallback из MLflow + каталог из S3).
+# Образ API-реранкера: FastAPI, LLM через vLLM и возврат входного порядка при fallback.
 # Собирается в kind как llmops-api:dev; см. platform/api.yaml.
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 
